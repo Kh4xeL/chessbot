@@ -293,6 +293,30 @@ struct Search {
     // previous move (piece, to), one and two plies back. Pieces are 0..11.
     std::vector<std::int16_t> cont = std::vector<std::int16_t>(12 * 64 * 12 * 64, 0);
     std::uint16_t counter[12][64] = {};   // quiet move that refuted the previous move
+
+    // Correction history: how far search results have landed from the static eval in
+    // positions with the same pawn structure (per side to move), as a running average.
+    // Added back to later static evals, so pruning decisions read a better estimate.
+    static constexpr int CORR_SIZE = 16384, CORR_GRAIN = 256, CORR_MAX = 64 * CORR_GRAIN;
+    std::vector<int> pawn_corr = std::vector<int>(2 * CORR_SIZE, 0);
+    static std::uint64_t pawn_key(const Board& b) {
+        const std::uint64_t w = b.pieces(chess::PieceType::PAWN, chess::Color::WHITE).getBits();
+        const std::uint64_t k = b.pieces(chess::PieceType::PAWN, chess::Color::BLACK).getBits();
+        const std::uint64_t h = (w * 0x9E3779B97F4A7C15ULL) ^ ((k + 0x632BE59BD9B4E019ULL) * 0xC2B2AE3D27D4EB4FULL);
+        return h ^ (h >> 29);
+    }
+    int& pawn_corr_entry(const Board& b) {
+        const int side = b.sideToMove() == chess::Color::WHITE ? 0 : CORR_SIZE;
+        return pawn_corr[side + (pawn_key(b) & (CORR_SIZE - 1))];
+    }
+    int corrected(const Board& b, int raw) {
+        return std::clamp(raw + pawn_corr_entry(b) / CORR_GRAIN, -TB_BOUND + 1, TB_BOUND - 1);
+    }
+    void update_corr(const Board& b, int raw, int best, int depth) {
+        int& e = pawn_corr_entry(b);
+        const int w = std::min(16, depth + 1);
+        e = std::clamp((e * (256 - w) + (best - raw) * CORR_GRAIN * w) / 256, -CORR_MAX, CORR_MAX);
+    }
     struct Frame {
         int piece = -1;   // piece moved at this ply (-1: none / null move)
         int to = 0;
@@ -475,7 +499,7 @@ struct Search {
         int best = -INF;
         int stand = 0;
         if (!in_check) {
-            stand = nn.evaluate(b);
+            stand = corrected(b, nn.evaluate(b));
             if (stand >= beta) {
                 tt_store_q(key, score_to_tt(stand, ply), 0, BOUND_LOWER);
                 return stand;
@@ -571,7 +595,8 @@ struct Search {
             }
         }
 
-        const int static_eval = in_check ? -INF : nn.evaluate(b);
+        const int raw_eval = in_check ? -INF : nn.evaluate(b);
+        const int static_eval = in_check ? -INF : corrected(b, raw_eval);
         const chess::Color stm = b.sideToMove();
         ss[ply].eval = static_eval;
         // "Improving": our static eval is better than two plies ago (our previous turn).
@@ -736,6 +761,13 @@ struct Search {
 
         if (best == -INF) return alpha;   // every move skipped (excluded / pruned)
         const Bound bound = best >= beta ? BOUND_LOWER : (best > orig_alpha ? BOUND_EXACT : BOUND_UPPER);
+        // Learn the eval's error when the result bounds it on the informative side: a
+        // fail-high above the eval, a fail-low below it, or an exact score. Not when a
+        // capture or promotion was best (that's material, not a misjudged position).
+        if (!excluded && !in_check && std::abs(best) < TB_BOUND &&
+            (bound == BOUND_UPPER || (!b.isCapture(best_move) && best_move.typeOf() != Move::PROMOTION)) &&
+            !(bound == BOUND_LOWER && best <= static_eval) && !(bound == BOUND_UPPER && best >= static_eval))
+            update_corr(b, raw_eval, best, depth);
         if (!excluded) tt_store(key, score_to_tt(best, ply), best_move.move(), depth, bound);
         return best;
     }
