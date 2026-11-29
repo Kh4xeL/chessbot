@@ -617,6 +617,11 @@ struct Search {
             }
         }
 
+        // Internal iterative reduction: with no hash move the ordering here is poor and the
+        // node was likely never searched before, so search it one ply shallower; the result
+        // fills the hash move for the next, deeper iteration.
+        if (depth >= 4 && !tt_move && !excluded) depth--;
+
         const int raw_eval = in_check ? -INF : nn.evaluate(b);
         const int static_eval = in_check ? -INF : corrected(b, raw_eval);
         const chess::Color stm = b.sideToMove();
