@@ -119,6 +119,8 @@ TUNE(qs_delta, 204, 50, 400)
 TUNE(asp_delta, 21, 8, 60)
 TUNE(hist_max_bonus, 405, 100, 1200)
 TUNE(counter_bonus, 815, 0, 2000)   // in thousands, ordering score of the counter-move
+TUNE(hp_depth, 4, 1, 8)            // history pruning: up to this depth
+TUNE(hp_margin, 128, 16, 1024)     // ... skip quiets whose history is below -margin * depth
 
 int LMR[64][64] = {};
 inline void init_lmr() {
@@ -721,6 +723,13 @@ struct Search {
             // Late move pruning: at shallow depth skip late quiet moves outright.
             if (!pv_node && !in_check && quiet && best > -MATE_BOUND && depth <= 3 &&
                 searched >= (improving ? lmp_imp_base + depth * depth * 2 : lmp_base + depth * depth))
+                continue;
+
+            // History pruning: at shallow depth skip quiets that keep failing here (butterfly +
+            // continuation history well below zero). Killers and the counter-move score above
+            // the history range, so they are never skipped.
+            if (!pv_node && !in_check && quiet && searched > 0 && best > -MATE_BOUND && depth <= hp_depth &&
+                scores[i] < -hp_margin * depth)
                 continue;
 
             // SEE pruning: at shallow depth skip moves that lose too much material outright.
