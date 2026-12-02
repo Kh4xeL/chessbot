@@ -59,6 +59,7 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
   | 4 | 202M | +17 ± 9 |
   | 5 | 232M | +14 ± 8 |
   | 6 | 262M | +12 ± 8 |
+  | 7 | 292M | +17 ± 9 |
 
   Each was an SPRT at 20k nodes per move. The trainer keeps the positions in host RAM (about 37 bytes each) and streams shuffled batches to the GPU, so GPU memory no longer limits the data size.
 * **Why it's fast:** a move only changes 2–4 pieces. Instead of recomputing the network, the engine adds and subtracts those few weight rows, in one pass per move. The first layer is int16-quantized, and the output layer uses AVX2. The AVX2 path and the one-pass update took the speed from 1.4M to 2.2M positions per second, worth +57 ± 14 Elo at 10 s + 0.1 s per game.
