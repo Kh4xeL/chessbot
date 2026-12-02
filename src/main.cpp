@@ -1042,7 +1042,7 @@ size_t choose_move(const RootResult& r, int elo, std::mt19937& rng) {
     if (elo >= 2900 || r.moves.size() < 2) return 0;
     // Sampling temperature in centipawns, interpolated between points calibrated with
     // scripts/calibrate_elo.py against Stockfish's UCI_Elo (1400 and up; below that extrapolated).
-    static const double pts[][2] = {{600, 700}, {800, 460}, {1400, 355}, {1800, 150}, {2200, 83}, {2600, 55}, {2900, 21}};
+    static const double pts[][2] = {{600, 700}, {800, 460}, {1400, 355}, {1800, 150}, {2200, 100}, {2600, 75}, {2900, 21}};
     double temp = 700;
     for (size_t i = 1; i < std::size(pts); i++) {
         if (elo <= pts[i][0]) {
