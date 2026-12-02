@@ -16,7 +16,11 @@ Network ("NNU2"):
 Targets: sigmoid(stockfish_cp / 400), blended with the game result where known
 (positions from real games, see label_fens.py):  t = L * eval + (1 - L) * result.
 
-The whole dataset lives on the GPU (32 bytes per position).
+The dataset lives in host RAM (~37 bytes per position); a loader thread gathers each
+shuffled batch into pinned memory and copies it to the GPU. Only the validation slice
+is kept on the GPU.
+
+Loss: |sigmoid(pred) - target| ** power (power 2 = squared error).
 
 Usage:  python training/train_nnue.py --epochs 15
 Writes: data/nnue_ckpt.pt (resumable) and assets/nnue.bin (quantized, for C++)
@@ -25,7 +29,9 @@ Writes: data/nnue_ckpt.pt (resumable) and assets/nnue.bin (quantized, for C++)
 import argparse
 import math
 import os
+import queue
 import struct
+import threading
 import time
 
 import numpy as np
@@ -118,25 +124,89 @@ def export(model, path, hidden, layout, mirror, n_ob):
         f.write(model.out.bias.detach().cpu().numpy().astype("<f4").tobytes())
 
 
-def shuffled(n, dev):
-    # on the CPU: torch.randperm on the GPU leaves ~3 GB of sort buffers in the cache
-    return torch.from_numpy(np.random.permutation(n).astype(np.int32)).to(dev)
-
-
-def load_dir(d, limit=0):
-    stm = np.fromfile(os.path.join(d, "stm.u8"), np.uint8)
+def dir_size(d):
     # a generator stopped mid-write can leave the files a record apart: use the common length
-    sizes = [len(stm), os.path.getsize(os.path.join(d, "boards.u8")) // 32,
+    sizes = [os.path.getsize(os.path.join(d, "stm.u8")), os.path.getsize(os.path.join(d, "boards.u8")) // 32,
              os.path.getsize(os.path.join(d, "scores.i16")) // 2]
     rp = os.path.join(d, "results.u8")
     if os.path.exists(rp):
         sizes.append(os.path.getsize(rp))
-    n = min(sizes) if not limit else min(limit, *sizes)
-    boards = np.fromfile(os.path.join(d, "boards.u8"), np.uint8, count=n * 32).reshape(n, 32)
-    scores = np.fromfile(os.path.join(d, "scores.i16"), np.int16, count=n)
-    rp = os.path.join(d, "results.u8")
-    results = np.fromfile(rp, np.uint8, count=n) if os.path.exists(rp) else np.full(n, 255, np.uint8)
-    return boards, scores, stm[:n], results
+    return min(sizes)
+
+
+def read_into(path, out):
+    """Fills the numpy array `out` from the start of a file, without a temporary copy."""
+    with open(path, "rb") as f:
+        f.readinto(memoryview(out).cast("B"))
+
+
+def load_all(dirs):
+    """Reads every source straight into one preallocated array per field (so peak RAM is
+    the dataset itself, ~36 bytes per position)."""
+    sizes = [dir_size(d) for d in dirs]
+    n = sum(sizes)
+    boards = np.empty((n, 32), np.uint8)
+    scores = np.empty(n, np.int16)
+    stm = np.empty(n, np.uint8)
+    results = np.full(n, 255, np.uint8)
+    at = 0
+    for d, k in zip(dirs, sizes):
+        read_into(os.path.join(d, "boards.u8"), boards[at:at + k])
+        read_into(os.path.join(d, "scores.i16"), scores[at:at + k])
+        read_into(os.path.join(d, "stm.u8"), stm[at:at + k])
+        rp = os.path.join(d, "results.u8")
+        if os.path.exists(rp):
+            read_into(rp, results[at:at + k])
+        at += k
+    return boards, scores, stm, results
+
+
+class Loader:
+    """Gathers shuffled training batches from host RAM on a background thread into a ring of
+    pinned buffers and ships them to the GPU asynchronously, so the dataset size is bounded
+    by host RAM rather than GPU memory."""
+
+    def __init__(self, boards, stm, target, pool, batch, dev, start_step, total_steps, nbuf=4):
+        self.boards, self.stm, self.target = boards, stm, target
+        self.pool, self.batch, self.dev = pool, batch, dev
+        self.steps_per_epoch = len(pool) // batch
+        self.bufs = [(torch.empty((batch, 32), dtype=torch.uint8).pin_memory(),
+                      torch.empty(batch, dtype=torch.uint8).pin_memory(),
+                      torch.empty(batch, dtype=torch.float32).pin_memory()) for _ in range(nbuf)]
+        self.events = [None] * nbuf
+        self.free, self.ready = queue.Queue(), queue.Queue()
+        for i in range(nbuf):
+            self.free.put(i)
+        self.thread = threading.Thread(target=self.run, args=(start_step, total_steps), daemon=True)
+        self.thread.start()
+
+    def run(self, step, total):
+        rng = np.random.default_rng(step)
+        order = None
+        while step < total:
+            k = step % self.steps_per_epoch
+            if order is None or k == 0:
+                rng.shuffle(self.pool)
+                order = torch.from_numpy(self.pool)
+            idx = order[k * self.batch:(k + 1) * self.batch]
+            i = self.free.get()
+            if self.events[i] is not None:
+                self.events[i].synchronize()      # the previous copy out of this buffer is done
+            b, s, t = self.bufs[i]
+            torch.index_select(self.boards, 0, idx, out=b)
+            torch.index_select(self.stm, 0, idx, out=s)
+            torch.index_select(self.target, 0, idx, out=t)
+            self.ready.put(i)
+            step += 1
+
+    def next(self):
+        i = self.ready.get()
+        b, s, t = (x.to(self.dev, non_blocking=True) for x in self.bufs[i])
+        ev = torch.cuda.Event()
+        ev.record()
+        self.events[i] = ev
+        self.free.put(i)
+        return b, s, t
 
 
 def main():
@@ -148,50 +218,54 @@ def main():
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--wdl", type=float, default=0.3, help="weight of the game result where known")
+    ap.add_argument("--power", type=float, default=2.0, help="loss exponent (2 = squared error)")
+    ap.add_argument("--threads", type=int, default=2, help="CPU threads for batch gathering")
     ap.add_argument("--val", type=int, default=500_000)
     ap.add_argument("--out", default=os.path.join(ROOT, "assets", "nnue.bin"))
     ap.add_argument("--ckpt", default=os.path.join(ROOT, "data", "nnue_ckpt.pt"))
     args = ap.parse_args()
 
     dev = torch.device("cuda")
+    torch.set_num_threads(args.threads)
     layout_list = KB_LAYOUTS[args.arch]
     mirror = args.arch != "v1"
     n_ob = 8 if args.arch != "v1" else 1
     n_kb = max(layout_list) + 1
     layout = torch.tensor(layout_list, device=dev)
 
-    parts = [load_dir(d) for d in args.data if os.path.exists(os.path.join(d, "stm.u8"))]
-    boards = np.concatenate([p[0] for p in parts])
-    scores = np.concatenate([p[1] for p in parts])
-    stm = np.concatenate([p[2] for p in parts])
-    results = np.concatenate([p[3] for p in parts])
-    n_src = len(parts)
-    del parts
+    dirs = [d for d in args.data if os.path.exists(os.path.join(d, "stm.u8"))]
+    boards, scores, stm, results = load_all(dirs)
     n = len(stm)
-    print(f"{n:,} positions from {n_src} source(s); {int((results != 255).sum()):,} with game results")
+    print(f"{n:,} positions from {len(dirs)} source(s); {int((results != 255).sum()):,} with game results",
+          flush=True)
 
-    # Targets are built on the CPU; the GPU holds only boards, stm and targets (37 bytes per
-    # position) plus the validation slice's raw scores.
-    perm = np.random.default_rng(0).permutation(n)
-    stm = stm[perm]
-    white = stm == 1
-    cp = scores[perm].astype(np.float32)
-    cp_stm_np = np.where(white, cp, -cp)
-    eval_np = (1 / (1 + np.exp(-cp_stm_np / SCALE))).astype(np.float32)
-    res = results[perm]
-    res_stm = np.where(white, res / 2, 1 - res / 2).astype(np.float32)
-    target_np = np.where(res != 255, (1 - args.wdl) * eval_np + args.wdl * res_stm, eval_np).astype(np.float32)
-    del cp, res, res_stm, scores, results
+    # Targets are built in place in chunks (a whole-array np.where would need several
+    # temporaries of 4-8 bytes per position).
+    target = np.empty(n, np.float32)
+    for i in range(0, n, 1 << 24):
+        j = min(n, i + (1 << 24))
+        white = stm[i:j] == 1
+        cp = scores[i:j].astype(np.float32)
+        ev = 1 / (1 + np.exp(-np.where(white, cp, -cp) / SCALE))
+        res = results[i:j]
+        res_stm = np.where(white, res / 2, 1 - res / 2)
+        target[i:j] = np.where(res != 255, (1 - args.wdl) * ev + args.wdl * res_stm, ev)
+    del results
 
+    # A fixed random validation slice (seed 0) goes to the GPU; the rest is the training pool.
     nv = args.val
-    train_n = n - nv
-    boards_g = torch.from_numpy(boards[perm]).to(dev)
-    del boards, perm
-    stm_g = torch.from_numpy(stm).to(dev)
-    target_g = torch.from_numpy(target_np).to(dev)
-    eval_t = torch.from_numpy(eval_np[train_n:]).to(dev)      # validation slice only
-    cp_stm = torch.from_numpy(cp_stm_np[train_n:]).to(dev)
-    del stm, target_np, eval_np, cp_stm_np
+    perm = np.random.default_rng(0).permutation(n).astype(np.int32)
+    val_idx, pool = np.sort(perm[:nv]), perm[nv:]
+    del perm
+    train_n = len(pool)
+    val_white = stm[val_idx] == 1
+    val_cp = np.where(val_white, scores[val_idx], -scores[val_idx].astype(np.int32)).astype(np.float32)
+    boards_v = torch.from_numpy(boards[val_idx]).to(dev)
+    stm_v = torch.from_numpy(stm[val_idx]).to(dev)
+    cp_stm = torch.from_numpy(val_cp).to(dev)
+    eval_t = torch.sigmoid(cp_stm / SCALE)
+    del scores, val_idx, val_white, val_cp
+    boards_c, stm_c, target_c = torch.from_numpy(boards), torch.from_numpy(stm), torch.from_numpy(target)
     model = NNUE(args.hidden, n_kb, n_ob).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     steps_per_epoch = train_n // args.batch
@@ -207,37 +281,31 @@ def main():
             step = st["step"]
             print(f"resumed at step {step}")
 
-    def batch(i, j=None, idx=None):
-        b = boards_g[idx] if idx is not None else boards_g[i:j]
-        s = stm_g[idx] if idx is not None else stm_g[i:j]
-        return make_features(b, s, layout, mirror, model.n_feat)
-
     def validate():
+        # always squared error against the eval, whatever --power is, so runs stay comparable
         model.eval()
         tot, mae = 0.0, 0.0
         with torch.no_grad():
-            for i in range(train_n, n, 65536):
-                j = min(n, i + 65536)
-                us, them, ob = batch(i, j)
+            for i in range(0, nv, 65536):
+                j = min(nv, i + 65536)
+                us, them, ob = make_features(boards_v[i:j], stm_v[i:j], layout, mirror, model.n_feat)
                 p = model(us, them, ob)
-                tot += ((torch.sigmoid(p) - eval_t[i - train_n:j - train_n]) ** 2).sum().item()
-                mae += (p * SCALE - cp_stm[i - train_n:j - train_n]).clamp(-SCALE * 4, SCALE * 4).abs().sum().item()
+                tot += ((torch.sigmoid(p) - eval_t[i:j]) ** 2).sum().item()
+                mae += (p * SCALE - cp_stm[i:j]).clamp(-SCALE * 4, SCALE * 4).abs().sum().item()
         model.train()
         return tot / nv, mae / nv
 
     print(f"arch {args.arch}: {n_kb} king buckets, {n_ob} output buckets, hidden {args.hidden}; "
-          f"{total_steps:,} steps ({args.epochs} epochs of {steps_per_epoch:,})")
+          f"{total_steps:,} steps ({args.epochs} epochs of {steps_per_epoch:,}); loss power {args.power}",
+          flush=True)
     t0 = time.time()
     run, run_n = 0.0, 0
-    order = shuffled(train_n, dev)
+    loader = Loader(boards_c, stm_c, target_c, pool, args.batch, dev, step, total_steps)
     while step < total_steps:
-        k = step % steps_per_epoch
-        if k == 0 and step > 0:
-            order = shuffled(train_n, dev)
-        idx = order[k * args.batch:(k + 1) * args.batch]
-        us, them, ob = batch(0, idx=idx)
+        b, s, t = loader.next()
+        us, them, ob = make_features(b, s, layout, mirror, model.n_feat)
         pred = model(us, them, ob)
-        loss = ((torch.sigmoid(pred) - target_g[idx]) ** 2).mean()
+        loss = (torch.sigmoid(pred) - t).abs().pow(args.power).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
