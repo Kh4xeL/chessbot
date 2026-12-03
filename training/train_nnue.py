@@ -22,7 +22,7 @@ is kept on the GPU.
 
 Loss: |sigmoid(pred) - target| ** power (power 2 = squared error).
 
-Usage:  python training/train_nnue.py --epochs 15
+Usage:  python training/train_nnue.py --epochs 30
 Writes: data/nnue_ckpt.pt (resumable) and assets/nnue.bin (quantized, for C++)
 """
 
@@ -214,7 +214,7 @@ def main():
     ap.add_argument("--data", nargs="+", default=[os.path.join(ROOT, "data"), os.path.join(ROOT, "data", "games_labeled")])
     ap.add_argument("--arch", choices=["v1", "v2"], default="v2")
     ap.add_argument("--hidden", type=int, default=512)
-    ap.add_argument("--epochs", type=float, default=15)
+    ap.add_argument("--epochs", type=float, default=30)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--wdl", type=float, default=0.3, help="weight of the game result where known")
