@@ -43,11 +43,11 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
 ```
 
 ### The NNUE (`src/nnue.hpp`)
-* **Shape:** `768 → 2×512 → 1` with SCReLU. The input is one-hot piece-squares, seen from both the side to move and the opponent.
-* **Training data:** 262M quiet positions (not in check, best move not a capture):
+* **Shape:** `768 → 2×512 → 1` with SCReLU and 8 output layers chosen by the number of pieces on the board. The input is one-hot piece-squares, seen from both the side to move and the opponent.
+* **Training data:** 292M quiet positions (not in check, best move not a capture):
   * 76M with Stockfish evaluations from the [Lichess evaluation database](https://database.lichess.org/#evals);
   * 6M from real Lichess games, labelled by Stockfish;
-  * 180M from the engine's own self-play games (below).
+  * 210M from the engine's own self-play games (below).
 * **Training target:** 70% the search score (as a win probability), 30% the game result where one is known.
 * **Self-play:** `engine --datagen` plays games against itself at 5,000 nodes per move from 8 random opening moves. It records the search score and the game's result for each quiet position. Games end early on a tablebase result or a long run of decisive or drawn scores. Each round adds 30M positions (about 4 hours on 6 cores) and retrains on everything so far:
 
