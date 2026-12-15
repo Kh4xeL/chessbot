@@ -13,6 +13,7 @@ Network ("NNU2"):
         own final layer).
     `--arch v1` gives the original 768 -> 2x512 -> 1 net (1 bucket, no mirroring);
     `--arch ob` is v1 plus the 8 material output buckets (no king buckets, no mirroring).
+    `--arch mirror` is ob plus horizontal mirroring (still one king bucket).
 
 Targets: sigmoid(stockfish_cp / 400), blended with the game result where known
 (positions from real games, see label_fens.py):  t = L * eval + (1 - L) * result.
@@ -213,7 +214,7 @@ class Loader:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", default=[os.path.join(ROOT, "data"), os.path.join(ROOT, "data", "games_labeled")])
-    ap.add_argument("--arch", choices=["v1", "ob", "v2"], default="v2")
+    ap.add_argument("--arch", choices=["v1", "ob", "mirror", "v2"], default="v2")
     ap.add_argument("--hidden", type=int, default=512)
     ap.add_argument("--epochs", type=float, default=30)
     ap.add_argument("--batch", type=int, default=16384)
@@ -228,8 +229,8 @@ def main():
 
     dev = torch.device("cuda")
     torch.set_num_threads(args.threads)
-    layout_list = KB_LAYOUTS["v1" if args.arch == "ob" else args.arch]
-    mirror = args.arch == "v2"
+    layout_list = KB_LAYOUTS["v2" if args.arch == "v2" else "v1"]
+    mirror = args.arch in ("mirror", "v2")
     n_ob = 1 if args.arch == "v1" else 8
     n_kb = max(layout_list) + 1
     layout = torch.tensor(layout_list, device=dev)
