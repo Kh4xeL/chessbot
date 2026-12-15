@@ -13,7 +13,8 @@ Network ("NNU2"):
         own final layer).
     `--arch v1` gives the original 768 -> 2x512 -> 1 net (1 bucket, no mirroring);
     `--arch ob` is v1 plus the 8 material output buckets (no king buckets, no mirroring).
-    `--arch mirror` is ob plus horizontal mirroring (still one king bucket).
+    `--arch mirror` is ob plus horizontal mirroring (still one king bucket);
+    `--arch kb` is mirror plus the 6 king buckets of the v2 layout, trained with a factoriser.
 
 Targets: sigmoid(stockfish_cp / 400), blended with the game result where known
 (positions from real games, see label_fens.py):  t = L * eval + (1 - L) * result.
@@ -55,15 +56,24 @@ KB_LAYOUTS = {
 
 
 class NNUE(torch.nn.Module):
-    def __init__(self, hidden, n_kb, n_ob):
+    """With `factor`, the table has 768 extra shared rows (the factoriser) that every
+    piece-square feature also activates, whatever the king bucket, so rarely seen buckets
+    still learn from all positions. The export folds them into each bucket's rows."""
+
+    def __init__(self, hidden, n_kb, n_ob, factor=False):
         super().__init__()
+        self.n_kb = n_kb
         self.n_feat = n_kb * 768
-        self.ft = torch.nn.EmbeddingBag(self.n_feat + 1, hidden, mode="sum", padding_idx=self.n_feat)
+        self.factor = factor
+        self.pad = self.n_feat + (768 if factor else 0)
+        self.ft = torch.nn.EmbeddingBag(self.pad + 1, hidden, mode="sum", padding_idx=self.pad)
         self.ft_bias = torch.nn.Parameter(torch.zeros(hidden))
         self.out = torch.nn.Linear(2 * hidden, n_ob)
         with torch.no_grad():
             self.ft.weight.normal_(0, 0.05)
-            self.ft.weight[self.n_feat].zero_()
+            if factor:
+                self.ft.weight[: self.n_feat].zero_()   # buckets start as the shared weights
+            self.ft.weight[self.pad].zero_()
 
     def forward(self, idx_us, idx_them, obucket):
         us = torch.clamp(self.ft(idx_us) + self.ft_bias, 0, 1) ** 2
@@ -75,12 +85,28 @@ class NNUE(torch.nn.Module):
     def clip(self):
         for p in self.parameters():
             p.data.clamp_(-CLIP, CLIP)
-        self.ft.weight.data[self.n_feat].zero_()
+        if self.factor:
+            # keep each bucket's exported weight (bucket + shared) inside the clip range
+            w = self.ft.weight.data
+            fac = w[self.n_feat:self.pad]
+            b = w[: self.n_feat].view(self.n_kb, 768, -1)
+            b.copy_((b + fac).clamp_(-CLIP, CLIP) - fac)
+        self.ft.weight.data[self.pad].zero_()
+
+    def bucket_weights(self):
+        """The [n_kb * 768, hidden] feature weights the engine uses (factoriser folded in)."""
+        w = self.ft.weight.detach()
+        if not self.factor:
+            return w[: self.n_feat]
+        fac = w[self.n_feat:self.pad]
+        return (w[: self.n_feat].view(self.n_kb, 768, -1) + fac).reshape(self.n_feat, -1)
 
 
-def make_features(packed, stm, layout, mirror, n_feat):
+def make_features(packed, stm, layout, mirror, n_feat, factor=False, pad=None):
     """packed [B,32] uint8 on GPU, stm [B] (1 = white). Returns feature indices [B,64]
+    ([B,128] with the factoriser: bucket features, then shared ones at n_feat + ...)
     for the side to move and the opponent, and the output bucket per sample."""
+    pad = n_feat if pad is None else pad
     lo = (packed & 15).long()
     hi = (packed >> 4).long()
     pc = torch.stack([lo, hi], dim=2).reshape(-1, 64)               # [B,64], a1 = 0
@@ -100,8 +126,11 @@ def make_features(packed, stm, layout, mirror, n_feat):
             ks = ks ^ (7 * m)
             s = s ^ (7 * m)
         bucket = layout[(ks >> 3) * 4 + (ks & 3)]   # files e-h only occur unmirrored (1 bucket)
-        idx = bucket * 768 + rel * 384 + t * 64 + s
-        return torch.where(occ, idx, n_feat)
+        base = rel * 384 + t * 64 + s
+        idx = torch.where(occ, bucket * 768 + base, pad)
+        if factor:
+            idx = torch.cat([idx, torch.where(occ, n_feat + base, pad)], dim=1)
+        return idx
 
     iw, ib = persp(True), persp(False)
     white = (stm == 1).unsqueeze(1)
@@ -115,7 +144,7 @@ def export(model, path, hidden, layout, mirror, n_ob):
        int16 ft_weight[n_kb*768][hidden] (x QA), int16 ft_bias[hidden] (x QA),
        float out_weight[n_ob][2*hidden], float out_bias[n_ob]."""
     n_kb = max(layout) + 1
-    ftw = model.ft.weight.detach().cpu()[: n_kb * 768]
+    ftw = model.bucket_weights().cpu()
     with open(path, "wb") as f:
         f.write(b"NNU2")
         f.write(struct.pack("<iiiB", hidden, n_kb, n_ob, 1 if mirror else 0))
@@ -214,7 +243,7 @@ class Loader:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", default=[os.path.join(ROOT, "data"), os.path.join(ROOT, "data", "games_labeled")])
-    ap.add_argument("--arch", choices=["v1", "ob", "mirror", "v2"], default="v2")
+    ap.add_argument("--arch", choices=["v1", "ob", "mirror", "kb", "v2"], default="v2")
     ap.add_argument("--hidden", type=int, default=512)
     ap.add_argument("--epochs", type=float, default=30)
     ap.add_argument("--batch", type=int, default=16384)
@@ -229,8 +258,9 @@ def main():
 
     dev = torch.device("cuda")
     torch.set_num_threads(args.threads)
-    layout_list = KB_LAYOUTS["v2" if args.arch == "v2" else "v1"]
-    mirror = args.arch in ("mirror", "v2")
+    layout_list = KB_LAYOUTS["v2" if args.arch in ("v2", "kb") else "v1"]
+    mirror = args.arch in ("mirror", "v2", "kb")
+    factor = args.arch == "kb"
     n_ob = 1 if args.arch == "v1" else 8
     n_kb = max(layout_list) + 1
     layout = torch.tensor(layout_list, device=dev)
@@ -268,7 +298,7 @@ def main():
     eval_t = torch.sigmoid(cp_stm / SCALE)
     del scores, val_idx, val_white, val_cp
     boards_c, stm_c, target_c = torch.from_numpy(boards), torch.from_numpy(stm), torch.from_numpy(target)
-    model = NNUE(args.hidden, n_kb, n_ob).to(dev)
+    model = NNUE(args.hidden, n_kb, n_ob, factor).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     steps_per_epoch = train_n // args.batch
     total_steps = int(args.epochs * steps_per_epoch)
@@ -290,7 +320,7 @@ def main():
         with torch.no_grad():
             for i in range(0, nv, 65536):
                 j = min(nv, i + 65536)
-                us, them, ob = make_features(boards_v[i:j], stm_v[i:j], layout, mirror, model.n_feat)
+                us, them, ob = make_features(boards_v[i:j], stm_v[i:j], layout, mirror, model.n_feat, factor, model.pad)
                 p = model(us, them, ob)
                 tot += ((torch.sigmoid(p) - eval_t[i:j]) ** 2).sum().item()
                 mae += (p * SCALE - cp_stm[i:j]).clamp(-SCALE * 4, SCALE * 4).abs().sum().item()
@@ -305,7 +335,7 @@ def main():
     loader = Loader(boards_c, stm_c, target_c, pool, args.batch, dev, step, total_steps)
     while step < total_steps:
         b, s, t = loader.next()
-        us, them, ob = make_features(b, s, layout, mirror, model.n_feat)
+        us, them, ob = make_features(b, s, layout, mirror, model.n_feat, factor, model.pad)
         pred = model(us, them, ob)
         loss = (torch.sigmoid(pred) - t).abs().pow(args.power).mean()
         opt.zero_grad(set_to_none=True)
