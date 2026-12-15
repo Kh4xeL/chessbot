@@ -14,7 +14,10 @@
  *
  * Accumulators are updated incrementally along the search path. When a king move
  * changes its own side's bucket or mirroring, that perspective is recomputed from
- * scratch after the move (Stack::finish). The old "NNU1" format (one bucket, no
+ * a cached accumulator for its new view after the move (Stack::finish): the cache
+ * keeps, per perspective and view, the accumulator and the pieces it was built from,
+ * so only the pieces that changed since that view was last used are applied
+ * ("Finny tables"). The old "NNU1" format (one bucket, no
  * mirroring, one output) still loads.
  */
 
@@ -47,6 +50,7 @@ struct Network {
     std::vector<std::int16_t> ft_b;   // [hidden]
     std::vector<float> out_w;         // [n_ob][2 * hidden]
     std::vector<float> out_b;         // [n_ob]
+    int generation = 0;               // bumped on every load (invalidates accumulator caches)
 
     bool load(const std::string& path) {
         std::ifstream f(path, std::ios::binary);
@@ -86,6 +90,7 @@ struct Network {
         f.read(reinterpret_cast<char*>(ft_b.data()), ft_b.size() * 2);
         f.read(reinterpret_cast<char*>(out_w.data()), out_w.size() * 4);
         f.read(reinterpret_cast<char*>(out_b.data()), out_b.size() * 4);
+        generation++;
         return static_cast<bool>(f);
     }
 };
@@ -211,6 +216,12 @@ inline int output(const Accumulator& a, bool white_to_move, int piece_count) {
     return std::clamp(static_cast<int>(out * SCALE), -20000, 20000);
 }
 
+// Accumulator cache entry for one (perspective, king bucket, mirroring) view.
+struct CacheEntry {
+    std::int16_t v[MAX_HIDDEN];
+    chess::Bitboard bb[2][6];   // [color][type] the pieces v was built from
+};
+
 /**
  * Incrementally maintained accumulator stack:
  *   push(board, move) BEFORE board.makeMove(move), finish(board) right after it,
@@ -219,6 +230,32 @@ inline int output(const Accumulator& a, bool white_to_move, int piece_count) {
 struct Stack {
     std::vector<Accumulator> acc = std::vector<Accumulator>(MAX_PLY + 4);
     int top = 0;
+    std::vector<CacheEntry> cache;   // [perspective][bucket][flip != 0]
+    int cache_gen = -1;
+
+    // Rebuilds one perspective from the cached accumulator of its view, applying only
+    // the pieces that differ from the ones that accumulator was built from.
+    void refresh_cached(Accumulator& a, const chess::Board& board, int p) {
+        if (cache_gen != NET.generation) {
+            cache.assign(static_cast<size_t>(2 * NET.n_kb * 2), CacheEntry{});
+            for (auto& e : cache) std::memcpy(e.v, NET.ft_b.data(), NET.hidden * 2);
+            cache_gen = NET.generation;
+        }
+        const View v = view_for(p, board.kingSq(color_of(p)).index());
+        CacheEntry& e = cache[(static_cast<size_t>(p) * NET.n_kb + v.bucket) * 2 + (v.flip ? 1 : 0)];
+        for (int c = 0; c < 2; c++) {
+            for (int t = 0; t < 6; t++) {
+                const chess::Bitboard now = board.pieces(chess::PieceType(static_cast<chess::PieceType::underlying>(t)), color_of(c));
+                chess::Bitboard added = now & ~e.bb[c][t], removed = e.bb[c][t] & ~now;
+                while (added) add_row(e.v, feature(p, v, c, t, added.pop()));
+                while (removed) sub_row(e.v, feature(p, v, c, t, removed.pop()));
+                e.bb[c][t] = now;
+            }
+        }
+        std::memcpy(a.v[p], e.v, NET.hidden * 2);
+        a.view[p] = v;
+        a.dirty[p] = false;
+    }
 
     void reset(const chess::Board& board) {
         top = 0;
@@ -294,7 +331,7 @@ struct Stack {
     void finish(const chess::Board& board) {
         Accumulator& a = acc[top];
         for (int p = 0; p < 2; p++)
-            if (a.dirty[p]) refresh_persp(a, board, p);
+            if (a.dirty[p]) refresh_cached(a, board, p);
     }
 
     void push_null() {
