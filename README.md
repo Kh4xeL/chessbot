@@ -70,9 +70,10 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
 * **Tried and not adopted:**
   * A hidden layer of 1024 instead of 512: −12 ± 8 Elo at 10 s + 0.1 s per game. Its evaluations are more accurate (validation loss 0.0068 vs 0.0071 on round 3 data), but it is about 30% slower.
   * A "v2" network with king buckets (the board seen relative to each king, mirrored) and separate output layers by piece count: −17 ± 13 Elo at 10 s + 0.1 s per game.
+  * 6 king buckets with a shared "factoriser" layer, on top of mirroring (gen8 data, 30 epochs): validation loss 0.00617 vs 0.00601, −51 ± 17 Elo at 20k nodes per move. Six copies of the input layer seem to need more than 322M positions.
   * A 50/50 mix of score and result as the target instead of 70/30: −33 ± 14 Elo at 20k nodes per move.
 
-  The engine and `train_nnue.py --arch v2 / --hidden` still support these networks.
+  The engine and `train_nnue.py --arch v2 / kb / --hidden` still support these networks.
 
 ### The rating-aware policy (`src/policy_net.hpp`)
 * **Model:** a 6-block × 96-channel residual CNN, in the spirit of Maia. Its input is:
