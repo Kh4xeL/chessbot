@@ -43,7 +43,7 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
 ```
 
 ### The NNUE (`src/nnue.hpp`)
-* **Shape:** `768 → 2×512 → 1` with SCReLU and 8 output layers chosen by the number of pieces on the board. The input is one-hot piece-squares, seen from both the side to move and the opponent.
+* **Shape:** `768 → 2×512 → 1` with SCReLU and 8 output layers chosen by the number of pieces on the board. The input is one-hot piece-squares, seen from both the side to move and the opponent. Each side's view is mirrored left-right when its king is on the e–h files, so the network only learns king positions on one half of the board.
 * **Training data:** 322M quiet positions (not in check, best move not a capture):
   * 76M with Stockfish evaluations from the [Lichess evaluation database](https://database.lichess.org/#evals);
   * 6M from real Lichess games, labelled by Stockfish;
@@ -63,9 +63,10 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
   | 7, 30 epochs | 292M | +8 ± 5 vs 15 epochs |
   | 7, 8 output buckets | 292M | +5 ± 4 vs 1 bucket |
   | 8 (output buckets) | 322M | +9 ± 6 |
+  | 8, mirrored | 322M | +15 ± 8 vs unmirrored; +19 ± 9 at 10 s + 0.1 s (2,000 games) |
 
   Each was an SPRT at 20k nodes per move. The trainer keeps the positions in host RAM (about 37 bytes each) and streams shuffled batches to the GPU, so GPU memory no longer limits the data size.
-* **Why it's fast:** a move only changes 2–4 pieces. Instead of recomputing the network, the engine adds and subtracts those few weight rows, in one pass per move. The first layer is int16-quantized, and the output layer uses AVX2. The AVX2 path and the one-pass update took the speed from 1.4M to 2.2M positions per second, worth +57 ± 14 Elo at 10 s + 0.1 s per game.
+* **Why it's fast:** a move only changes 2–4 pieces. Instead of recomputing the network, the engine adds and subtracts those few weight rows, in one pass per move. The first layer is int16-quantized, and the output layer uses AVX2. The AVX2 path and the one-pass update took the speed from 1.4M to 2.2M positions per second, worth +57 ± 14 Elo at 10 s + 0.1 s per game. When a king crosses between the d and e files, its side's view flips and needs a rebuild; a cache of accumulators per king half ("Finny tables") turns that into a diff against the last position seen there, which keeps the mirrored network at 2.25M positions per second instead of 1.76M.
 * **Tried and not adopted:**
   * A hidden layer of 1024 instead of 512: −12 ± 8 Elo at 10 s + 0.1 s per game. Its evaluations are more accurate (validation loss 0.0068 vs 0.0071 on round 3 data), but it is about 30% slower.
   * A "v2" network with king buckets (the board seen relative to each king, mirrored) and separate output layers by piece count: −17 ± 13 Elo at 10 s + 0.1 s per game.
