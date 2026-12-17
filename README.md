@@ -156,7 +156,7 @@ Each popular move is checked by a short fixed-node search, and with full hints t
 * **Threads:** Lazy SMP. Helper threads share a lock-free transposition table (`--threads N`). 4 threads gained about +160 Elo over 1.
 * **Pruning:** principal variation search, null-move pruning (off with less than a rook or two minor pieces, where zugzwang is common), reverse futility pruning, ProbCut, late move reductions, late move pruning and SEE pruning. Pruning is stricter when the side to move's eval is falling ("improving" flag).
 * **Extensions:** check extensions, and singular extensions with multi-cut. When the hash move is much better than every alternative, it is searched one ply deeper.
-* **Move ordering:** hash move, captures ranked by static exchange evaluation (SEE), then killers, counter-moves, and history with continuation history (what worked after the previous 1–2 moves).
+* **Move ordering:** hash move, captures ranked by static exchange evaluation (SEE), then killers, counter-moves, and history with continuation history (what worked after the previous 1–2 moves). The history table is split by whether the move's from and to squares are attacked by the opponent (+9 ± 5 at 10 s + 0.1 s, 4,444 games).
 * **Transposition table:** 64 MB in 4-slot buckets, each one cache line. Entries carry the search that wrote them, so leftovers from earlier moves are replaced first.
 * **Quiescence search:** follows captures to the end, skipping losing ones (SEE) and hopeless ones (delta pruning). It reads and writes the hash table.
 * **Tuning:** 20 search constants are UCI options (`rfp_margin`, `lmr_div`, …). Their defaults come from 60,000 SPSA games (`scripts/spsa.py`).
