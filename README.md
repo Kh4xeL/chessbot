@@ -74,6 +74,7 @@ Full-strength Stockfish is still far ahead: even with 3 s per move against Stock
   * A "v2" network with king buckets (the board seen relative to each king, mirrored) and separate output layers by piece count: −17 ± 13 Elo at 10 s + 0.1 s per game.
   * 6 king buckets with a shared "factoriser" layer, on top of mirroring (gen8 data, 30 epochs): validation loss 0.00617 vs 0.00601, −51 ± 17 Elo at 20k nodes per move. Six copies of the input layer seem to need more than 322M positions.
   * A 50/50 mix of score and result as the target instead of 70/30: −33 ± 14 Elo at 20k nodes per move.
+  * A second Leela month (Jan 2024) in place of self-play rounds 4–7 (382M positions: 270M Leela, Lichess, gen8): −23 ± 11 Elo at 20k nodes per move. Our own self-play games seem to matter more than extra Leela data.
 
   The engine and `train_nnue.py --arch v2 / kb / --hidden` still support these networks.
 
