@@ -290,7 +290,9 @@ struct Search {
     std::uint64_t node_limit = 0;   // 0 = none
 
     std::uint16_t killers[MAX_PLY][2] = {};
-    int history[2][64][64] = {};
+    // Butterfly history, split by whether the from and to squares are attacked by the
+    // opponent: moving a piece out of an attack and into one are judged separately.
+    int history[2][2][2][64][64] = {};
     // Continuation history: how a quiet move (piece, to) did right after a given
     // previous move (piece, to), one and two plies back. Pieces are 0..11.
     std::vector<std::int16_t> cont = std::vector<std::int16_t>(12 * 64 * 12 * 64, 0);
@@ -346,6 +348,7 @@ struct Search {
         int to = 0;
         int eval = -INF;  // static eval at this ply (-INF when in check)
         std::uint16_t excluded = 0;   // move skipped by a singular-extension search
+        std::uint64_t threats = 0;    // squares the opponent attacks (side to move's view)
     };
     Frame ss[MAX_PLY + 4];
     Move pv[MAX_PLY][MAX_PLY];
@@ -444,6 +447,28 @@ struct Search {
         const int from = m.from().index(), to = m.to().index();
         return m.typeOf() == Move::CASTLING ? (from & 56) + (to > from ? 6 : 2) : to;
     }
+    // Every square the side not to move attacks.
+    static std::uint64_t enemy_attacks(const Board& b) {
+        const auto them = ~b.sideToMove();
+        const chess::Bitboard occ = b.occ();
+        const chess::Bitboard pawns = b.pieces(chess::PieceType::PAWN, them);
+        chess::Bitboard seen = them == chess::Color::WHITE
+            ? chess::attacks::pawnLeftAttacks<chess::Color::WHITE>(pawns) | chess::attacks::pawnRightAttacks<chess::Color::WHITE>(pawns)
+            : chess::attacks::pawnLeftAttacks<chess::Color::BLACK>(pawns) | chess::attacks::pawnRightAttacks<chess::Color::BLACK>(pawns);
+        auto knights = b.pieces(chess::PieceType::KNIGHT, them);
+        while (knights) seen |= chess::attacks::knight(knights.pop());
+        const auto queens = b.pieces(chess::PieceType::QUEEN, them);
+        auto diag = b.pieces(chess::PieceType::BISHOP, them) | queens;
+        while (diag) seen |= chess::attacks::bishop(diag.pop(), occ);
+        auto ortho = b.pieces(chess::PieceType::ROOK, them) | queens;
+        while (ortho) seen |= chess::attacks::rook(ortho.pop(), occ);
+        seen |= chess::attacks::king(b.kingSq(them));
+        return seen.getBits();
+    }
+    int& hist(int c, std::uint64_t threats, const Move& m) {
+        const int from = m.from().index(), to = m.to().index();
+        return history[c][(threats >> from) & 1][(threats >> to) & 1][from][to];
+    }
     std::int16_t* cont_entry(int ply, int back, int piece, int to) {
         if (ply < back) return nullptr;
         const Frame& f = ss[ply - back];
@@ -453,7 +478,7 @@ struct Search {
     int quiet_score(const Board& b, const Move& m, int ply) {
         const int c = b.sideToMove() == chess::Color::WHITE ? 0 : 1;
         const int piece = moved_piece(b, m), to = dest(m);
-        int sc = history[c][m.from().index()][m.to().index()];
+        int sc = hist(c, ss[ply].threats, m);
         if (auto* e = cont_entry(ply, 1, piece, to)) sc += *e;
         if (auto* e = cont_entry(ply, 2, piece, to)) sc += *e;
         return sc;
@@ -485,7 +510,7 @@ struct Search {
             return quiet_score(b, m, ply);
         }
         const int c = b.sideToMove() == chess::Color::WHITE ? 0 : 1;
-        return history[c][m.from().index()][m.to().index()];
+        return hist(c, 0, m);
     }
 
     // Selection sort step: brings the best remaining move to position i.
@@ -687,6 +712,7 @@ struct Search {
         if (excluded && moves.size() == 1) return alpha;   // the only move is excluded: nothing else to try
 
         int scores[256];
+        ss[ply].threats = enemy_attacks(b);
         for (int i = 0; i < moves.size(); i++) scores[i] = score_move(b, moves[i], tt_move, ply);
 
         // Singular extension: if the hash move is much better than every alternative
@@ -783,7 +809,7 @@ struct Search {
                             for (int q = 0; q < n_quiets; q++) {
                                 const Move qm = quiets_tried[q];
                                 const int delta = (qm == m) ? bonus : -bonus;
-                                gravity(history[c][qm.from().index()][qm.to().index()], delta);
+                                gravity(hist(c, ss[ply].threats, qm), delta);
                                 const int pc = moved_piece(b, qm), to = dest(qm);
                                 if (auto* e = cont_entry(ply, 1, pc, to)) gravity16(*e, delta);
                                 if (auto* e = cont_entry(ply, 2, pc, to)) gravity16(*e, delta);
@@ -874,9 +900,7 @@ RootResult iterate(Search& T, Board board, std::vector<RootMove> rms, int max_de
     T.start = std::chrono::steady_clock::now();
     T.nn.reset(board);
     std::memset(T.killers, 0, sizeof(T.killers));
-    for (auto& side : T.history)
-        for (auto& row : side)
-            for (auto& h : row) h /= 2;
+    for (int* h = &T.history[0][0][0][0][0], *e = h + sizeof(T.history) / sizeof(int); h < e; h++) *h /= 2;
     for (auto& h : T.cont) h /= 2;
 
     const int K = std::max(1, std::min(multipv, static_cast<int>(rms.size())));
